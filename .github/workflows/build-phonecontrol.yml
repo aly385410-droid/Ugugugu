@@ -1,0 +1,78 @@
+name: Build PhoneControl Windows Installer
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repo (to get the uploaded zip)
+        uses: actions/checkout@v4
+
+      - name: Unzip project
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Filter "PhoneControl*.zip" | Select-Object -First 1
+          if (-not $zip) { throw "PhoneControl.zip was not found on the repository main page" }
+          Expand-Archive -Path $zip.FullName -DestinationPath project -Force
+          Get-ChildItem project
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Download scrcpy (includes adb) to bundle inside the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path scrcpy_dl | Out-Null
+          gh release download --repo Genymobile/scrcpy --pattern "scrcpy-win64-*.zip" --dir scrcpy_dl
+          $z = Get-ChildItem scrcpy_dl -Filter "*.zip" | Select-Object -First 1
+          Expand-Archive -Path $z.FullName -DestinationPath scrcpy_x -Force
+          $inner = Get-ChildItem scrcpy_x -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path project/tools | Out-Null
+          Copy-Item -Path "$($inner.FullName)\*" -Destination project/tools -Recurse -Force
+          if (-not (Test-Path project/tools/adb.exe)) { throw "adb.exe missing from scrcpy package" }
+          if (-not (Test-Path project/tools/scrcpy.exe)) { throw "scrcpy.exe missing from scrcpy package" }
+          Get-ChildItem project/tools
+
+      - name: Publish the app (self-contained, single file)
+        shell: pwsh
+        run: |
+          dotnet publish project/PhoneControl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o project/publish
+          if (-not (Test-Path project/publish/PhoneControl.exe)) { throw "publish failed" }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Get Arabic wizard language file (optional)
+        shell: pwsh
+        run: |
+          try {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/Arabic.isl" -OutFile project/Arabic.isl -ErrorAction Stop
+            if ((Get-Item project/Arabic.isl).Length -lt 1000) { Remove-Item project/Arabic.isl -Force }
+          } catch {
+            Write-Host "Arabic.isl not available, the wizard will use the default language"
+            if (Test-Path project/Arabic.isl) { Remove-Item project/Arabic.isl -Force }
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+          & $iscc "project\installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-ChildItem project/output
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneControl-Setup
+          path: project/output/PhoneControl-Setup.exe
